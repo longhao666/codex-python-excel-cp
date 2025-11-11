@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """
-批量把本地图片按顺序写入 Excel 单个工作表，并把每页缩放到指定厘米。
+将指定文件夹中的图片依次插入同一个 Excel 工作表：
+- 每张图片缩放到给定的厘米尺寸（保持原始纵横比）
+- 在一页空间内尽可能塞入多张，超出时自动分页继续
 
 示例：
     python image_excel_export.py ./photos output.xlsx --width-cm 8 --height-cm 6
@@ -17,16 +19,20 @@ from PIL import Image as PILImage
 from openpyxl import Workbook
 from openpyxl.drawing.image import Image as XLImage
 from openpyxl.worksheet.pagebreak import Break
+
 SUPPORTED_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}
 DEFAULT_CM = 10.0
 DEFAULT_DPI = 96.0
+DEFAULT_PAGE_HEIGHT_CM = 29.7  # A4 长边
 BASE_ROW_HEIGHT_PT = 15.0
 ROW_GAP = 4
+BASE_ROW_HEIGHT_CM = BASE_ROW_HEIGHT_PT / 72.0 * 2.54
+BLOCK_GAP_CM = ROW_GAP * BASE_ROW_HEIGHT_CM
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="把目录中的图片按顺序导出到 Excel 单个工作表，分页一图并缩放到指定厘米（保持原始纵横比）。",
+        description="把目录中的图片按顺序导出到 Excel 单个工作表，分页填充并缩放到指定厘米（保持原始纵横比）。",
     )
     parser.add_argument(
         "source",
@@ -54,7 +60,13 @@ def parse_args() -> argparse.Namespace:
         "--dpi",
         type=float,
         default=DEFAULT_DPI,
-        help=f"厘米转像素使用的 DPI，默认 {DEFAULT_DPI}。修改可匹配打印设置。",
+        help=f"厘米转像素使用的 DPI，默认 {DEFAULT_DPI}。可根据打印设置调整。",
+    )
+    parser.add_argument(
+        "--page-height-cm",
+        type=float,
+        default=DEFAULT_PAGE_HEIGHT_CM,
+        help=f"单页可用高度（厘米），超出时自动分页。默认 {DEFAULT_PAGE_HEIGHT_CM}cm。",
     )
     return parser.parse_args()
 
@@ -91,7 +103,7 @@ def pixels_to_cm(px: int, dpi: float) -> float:
 
 
 def px_to_column_width(px: int) -> float:
-    # Excel 大致以 7px 为 1 列宽字符，这里取近似，足以覆盖图片。
+    # Excel 约以 7px 表示一个列宽单位，这里取近似值即可覆盖图片宽度
     return round(px / 7.0, 2)
 
 
@@ -111,6 +123,10 @@ def calculate_scaled_dimensions(image_path: Path, max_width_px: int, max_height_
     return min(scaled_width, max_width_px), min(scaled_height, max_height_px)
 
 
+def block_consumption_cm(height_cm: float) -> float:
+    return height_cm + BLOCK_GAP_CM
+
+
 def rows_needed(height_cm: float) -> int:
     height_points = cm_to_points(height_cm)
     consumed_rows = max(1, int(math.ceil(height_points / BASE_ROW_HEIGHT_PT)))
@@ -122,11 +138,8 @@ def add_image_block(
     image_path: Path,
     width_px: int,
     height_px: int,
-    width_cm: float,
     height_cm: float,
     start_row: int,
-    index: int,
-    total_images: int,
 ) -> int:
     img = XLImage(str(image_path))
     img.width = width_px
@@ -137,12 +150,16 @@ def add_image_block(
     sheet.row_dimensions[start_row].height = cm_to_points(height_cm) + 10
 
     next_row = start_row + rows_needed(height_cm)
-    if index < total_images:
-        sheet.row_breaks.append(Break(id=next_row - 1))
     return next_row
 
 
-def build_workbook(images: Iterable[Path], width_cm: float, height_cm: float, dpi: float) -> Workbook:
+def build_workbook(
+    images: Iterable[Path],
+    width_cm: float,
+    height_cm: float,
+    dpi: float,
+    page_height_cm: float,
+) -> Workbook:
     max_width_px = cm_to_pixels(width_cm, dpi)
     max_height_px = cm_to_pixels(height_cm, dpi)
 
@@ -157,41 +174,55 @@ def build_workbook(images: Iterable[Path], width_cm: float, height_cm: float, dp
 
     image_list = list(images)
     current_row = 1
-    for idx, image_path in enumerate(image_list, start=1):
+    current_page_consumption = 0.0
+
+    for image_path in image_list:
         scaled_width_px, scaled_height_px = calculate_scaled_dimensions(
             image_path,
             max_width_px,
             max_height_px,
         )
-        scaled_width_cm = pixels_to_cm(scaled_width_px, dpi)
         scaled_height_cm = pixels_to_cm(scaled_height_px, dpi)
+        block_height = block_consumption_cm(scaled_height_cm)
+
+        if current_row > 1 and current_page_consumption + block_height > page_height_cm:
+            sheet.row_breaks.append(Break(id=current_row - 1))
+            current_page_consumption = 0.0
+
         current_row = add_image_block(
             sheet,
             image_path,
             scaled_width_px,
             scaled_height_px,
-            scaled_width_cm,
             scaled_height_cm,
             current_row,
-            idx,
-            len(image_list),
         )
+        current_page_consumption = min(page_height_cm, current_page_consumption + block_height)
+
     return workbook
 
 
-def validate_dimensions(width_cm: float, height_cm: float, dpi: float) -> None:
+def validate_dimensions(width_cm: float, height_cm: float, dpi: float, page_height_cm: float) -> None:
     if width_cm <= 0 or height_cm <= 0:
         raise ValueError("宽度和高度必须大于 0。")
     if dpi <= 0:
         raise ValueError("DPI 必须大于 0。")
+    if page_height_cm <= 0:
+        raise ValueError("单页高度必须大于 0。")
 
 
 def main() -> None:
     args = parse_args()
     try:
-        validate_dimensions(args.width_cm, args.height_cm, args.dpi)
+        validate_dimensions(args.width_cm, args.height_cm, args.dpi, args.page_height_cm)
         images = gather_images(args.source)
-        workbook = build_workbook(images, args.width_cm, args.height_cm, args.dpi)
+        workbook = build_workbook(
+            images,
+            args.width_cm,
+            args.height_cm,
+            args.dpi,
+            args.page_height_cm,
+        )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         workbook.save(args.output)
         print(f"已写入 {len(images)} 张图片到 {args.output}")
