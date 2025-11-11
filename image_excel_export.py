@@ -18,16 +18,19 @@ from typing import Iterable, List
 from PIL import Image as PILImage
 from openpyxl import Workbook
 from openpyxl.drawing.image import Image as XLImage
+from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.pagebreak import Break
 
 SUPPORTED_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}
 DEFAULT_CM = 10.0
 DEFAULT_DPI = 96.0
+DEFAULT_PAGE_WIDTH_CM = 21.0  # A4 短边
 DEFAULT_PAGE_HEIGHT_CM = 29.7  # A4 长边
 BASE_ROW_HEIGHT_PT = 15.0
 ROW_GAP = 4
 BASE_ROW_HEIGHT_CM = BASE_ROW_HEIGHT_PT / 72.0 * 2.54
 BLOCK_GAP_CM = ROW_GAP * BASE_ROW_HEIGHT_CM
+COLUMN_GAP_CHARS = 2.0
 
 
 def parse_args() -> argparse.Namespace:
@@ -61,6 +64,12 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=DEFAULT_DPI,
         help=f"厘米转像素使用的 DPI，默认 {DEFAULT_DPI}。可根据打印设置调整。",
+    )
+    parser.add_argument(
+        "--page-width-cm",
+        type=float,
+        default=DEFAULT_PAGE_WIDTH_CM,
+        help=f"单页可用宽度（厘米），用于计算每页可放列数。默认 {DEFAULT_PAGE_WIDTH_CM}cm。",
     )
     parser.add_argument(
         "--page-height-cm",
@@ -138,19 +147,15 @@ def add_image_block(
     image_path: Path,
     width_px: int,
     height_px: int,
-    height_cm: float,
+    column_letter: str,
     start_row: int,
-) -> int:
+) -> None:
     img = XLImage(str(image_path))
     img.width = width_px
     img.height = height_px
 
-    anchor = f"A{start_row}"
+    anchor = f"{column_letter}{start_row}"
     sheet.add_image(img, anchor)
-    sheet.row_dimensions[start_row].height = cm_to_points(height_cm) + 10
-
-    next_row = start_row + rows_needed(height_cm)
-    return next_row
 
 
 def build_workbook(
@@ -158,15 +163,19 @@ def build_workbook(
     width_cm: float,
     height_cm: float,
     dpi: float,
+    page_width_cm: float,
     page_height_cm: float,
 ) -> Workbook:
     max_width_px = cm_to_pixels(width_cm, dpi)
     max_height_px = cm_to_pixels(height_cm, dpi)
+    columns_per_page = max(1, int(page_width_cm // width_cm))
 
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "Images"
-    sheet.column_dimensions["A"].width = px_to_column_width(max_width_px)
+    for col_idx in range(1, columns_per_page + 1):
+        col_letter = get_column_letter(col_idx)
+        sheet.column_dimensions[col_letter].width = px_to_column_width(max_width_px) + COLUMN_GAP_CHARS
     orientation = "landscape" if width_cm >= height_cm else "portrait"
     sheet.page_setup.orientation = orientation
     sheet.page_setup.fitToWidth = 1
@@ -175,38 +184,63 @@ def build_workbook(
     image_list = list(images)
     current_row = 1
     current_page_consumption = 0.0
+    row_height_cm = 0.0
+    row_height_rows = 0
+    col_idx = 0
 
-    for image_path in image_list:
+    for idx, image_path in enumerate(image_list, start=1):
         scaled_width_px, scaled_height_px = calculate_scaled_dimensions(
             image_path,
             max_width_px,
             max_height_px,
         )
         scaled_height_cm = pixels_to_cm(scaled_height_px, dpi)
-        block_height = block_consumption_cm(scaled_height_cm)
-
-        if current_row > 1 and current_page_consumption + block_height > page_height_cm:
-            sheet.row_breaks.append(Break(id=current_row - 1))
-            current_page_consumption = 0.0
-
-        current_row = add_image_block(
+        column_letter = get_column_letter(col_idx + 1)
+        add_image_block(
             sheet,
             image_path,
             scaled_width_px,
             scaled_height_px,
-            scaled_height_cm,
+            column_letter,
             current_row,
         )
-        current_page_consumption = min(page_height_cm, current_page_consumption + block_height)
+        row_height_cm = max(row_height_cm, scaled_height_cm)
+        row_height_rows = max(row_height_rows, rows_needed(scaled_height_cm))
+
+        col_idx += 1
+        row_complete = col_idx == columns_per_page
+        last_image = idx == len(image_list)
+
+        if row_complete or last_image:
+            row_block_height = block_consumption_cm(row_height_cm)
+            if current_page_consumption > 0 and current_page_consumption + row_block_height > page_height_cm and current_row > 1:
+                sheet.row_breaks.append(Break(id=current_row - 1))
+                current_page_consumption = 0.0
+
+            sheet.row_dimensions[current_row].height = cm_to_points(row_height_cm) + 10
+            current_page_consumption = min(page_height_cm, current_page_consumption + row_block_height)
+
+            current_row += row_height_rows
+            row_height_cm = 0.0
+            row_height_rows = 0
+            col_idx = 0
 
     return workbook
 
 
-def validate_dimensions(width_cm: float, height_cm: float, dpi: float, page_height_cm: float) -> None:
+def validate_dimensions(
+    width_cm: float,
+    height_cm: float,
+    dpi: float,
+    page_width_cm: float,
+    page_height_cm: float,
+) -> None:
     if width_cm <= 0 or height_cm <= 0:
         raise ValueError("宽度和高度必须大于 0。")
     if dpi <= 0:
         raise ValueError("DPI 必须大于 0。")
+    if page_width_cm <= 0:
+        raise ValueError("单页宽度必须大于 0。")
     if page_height_cm <= 0:
         raise ValueError("单页高度必须大于 0。")
 
@@ -214,13 +248,20 @@ def validate_dimensions(width_cm: float, height_cm: float, dpi: float, page_heig
 def main() -> None:
     args = parse_args()
     try:
-        validate_dimensions(args.width_cm, args.height_cm, args.dpi, args.page_height_cm)
+        validate_dimensions(
+            args.width_cm,
+            args.height_cm,
+            args.dpi,
+            args.page_width_cm,
+            args.page_height_cm,
+        )
         images = gather_images(args.source)
         workbook = build_workbook(
             images,
             args.width_cm,
             args.height_cm,
             args.dpi,
+            args.page_width_cm,
             args.page_height_cm,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
