@@ -1,3 +1,5 @@
+**沟通语言：所有交流请使用中文。**
+
 # OpenSpec Instructions
 
 Instructions for AI coding assistants using OpenSpec for spec-driven development.
