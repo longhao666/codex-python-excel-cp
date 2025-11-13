@@ -29,7 +29,8 @@ DEFAULT_CM = 10.0
 DEFAULT_DPI = 96.0
 DEFAULT_PAGE_WIDTH_CM = 21.0  # A4 短边
 DEFAULT_PAGE_HEIGHT_CM = 29.7  # A4 长边
-DEFAULT_SPACING_CM = 0.2
+DEFAULT_VERTICAL_SPACING_CM = 0.2
+DEFAULT_HORIZONTAL_SPACING_CM = 0.0
 BASE_ROW_HEIGHT_PT = 15.0
 BASE_ROW_HEIGHT_CM = BASE_ROW_HEIGHT_PT / 72.0 * 2.54
 DEFAULT_COLUMN_WIDTH_PX = 64.0  # Excel 默认为 8.43 字符 ≈ 64px
@@ -72,13 +73,19 @@ def parse_args() -> argparse.Namespace:
         "--page-width-cm",
         type=float,
         default=DEFAULT_PAGE_WIDTH_CM,
-        help=f"????????????????? 0 ?????????????? 21.0cm?",
+        help=f"单页纸张宽度（厘米），页边距固定为 0，用于计算每行可放图片的总宽度。默认 {DEFAULT_PAGE_WIDTH_CM}cm。",
     )
     parser.add_argument(
         "--page-height-cm",
         type=float,
         default=DEFAULT_PAGE_HEIGHT_CM,
-        help=f"????????????????? 0 ???????????? 29.7cm?",
+        help=f"单页纸张高度（厘米），页边距固定为 0，用于判定分页阈值。默认 {DEFAULT_PAGE_HEIGHT_CM}cm。",
+    )
+    parser.add_argument(
+        "--horizontal-spacing-cm",
+        type=float,
+        default=DEFAULT_HORIZONTAL_SPACING_CM,
+        help=f"同一行相邻图片之间的最小水平间距（厘米），默认 {DEFAULT_HORIZONTAL_SPACING_CM}cm。",
     )
     return parser.parse_args()
 
@@ -130,7 +137,7 @@ def rows_for_height(height_cm: float) -> int:
     return max(1, int(math.ceil(height_cm / BASE_ROW_HEIGHT_CM)))
 
 
-def rows_for_spacing(spacing_cm: float = DEFAULT_SPACING_CM) -> int:
+def rows_for_spacing(spacing_cm: float = DEFAULT_VERTICAL_SPACING_CM) -> int:
     if spacing_cm <= 0:
         return 0
     return max(1, int(math.ceil(spacing_cm / BASE_ROW_HEIGHT_CM)))
@@ -140,7 +147,7 @@ def columns_for_width(width_cm: float) -> int:
     return max(1, int(math.ceil(width_cm / DEFAULT_COLUMN_WIDTH_CM)))
 
 
-def columns_for_spacing(spacing_cm: float = DEFAULT_SPACING_CM) -> int:
+def columns_for_spacing(spacing_cm: float = DEFAULT_HORIZONTAL_SPACING_CM) -> int:
     if spacing_cm <= 0:
         return 0
     return max(1, int(math.ceil(spacing_cm / DEFAULT_COLUMN_WIDTH_CM)))
@@ -169,6 +176,8 @@ def build_workbook(
     dpi: float,
     page_width_cm: float,
     page_height_cm: float,
+    vertical_spacing_cm: float = DEFAULT_VERTICAL_SPACING_CM,
+    horizontal_spacing_cm: float = DEFAULT_HORIZONTAL_SPACING_CM,
 ) -> Workbook:
     max_width_px = cm_to_pixels(width_cm, dpi)
     max_height_px = cm_to_pixels(height_cm, dpi)
@@ -181,8 +190,7 @@ def build_workbook(
     sheet.page_margins.right = 0
     sheet.page_margins.header = 0
     sheet.page_margins.footer = 0
-    orientation = "landscape" if width_cm >= height_cm else "portrait"
-    sheet.page_setup.orientation = orientation
+    sheet.page_setup.orientation = "portrait"
     sheet.page_setup.fitToWidth = 1
     sheet.page_setup.fitToHeight = 0
 
@@ -194,14 +202,14 @@ def build_workbook(
     row_width_consumption = 0.0
     images_in_row = 0
     current_column_index = 1
-    row_spacing_rows = rows_for_spacing()
-    column_spacing_cols = columns_for_spacing()
+    row_spacing_rows = rows_for_spacing(vertical_spacing_cm)
+    column_spacing_cols = columns_for_spacing(horizontal_spacing_cm)
 
     def finalize_row(has_more_images: bool) -> None:
         nonlocal current_row, row_height_cm, row_height_rows, current_page_consumption
         if row_height_cm <= 0:
             return
-        spacing_to_apply_cm = DEFAULT_SPACING_CM if has_more_images else 0.0
+        spacing_to_apply_cm = vertical_spacing_cm if has_more_images else 0.0
         row_total_height = row_height_cm + spacing_to_apply_cm
         if (
             current_page_consumption > 0
@@ -226,7 +234,7 @@ def build_workbook(
         )
         scaled_width_cm = pixels_to_cm(scaled_width_px, dpi)
         scaled_height_cm = pixels_to_cm(scaled_height_px, dpi)
-        required_width_cm = scaled_width_cm if images_in_row == 0 else scaled_width_cm + DEFAULT_SPACING_CM
+        required_width_cm = scaled_width_cm if images_in_row == 0 else scaled_width_cm + horizontal_spacing_cm
         if images_in_row > 0 and row_width_consumption + required_width_cm > page_width_cm:
             finalize_row(has_more_images=True)
             row_width_consumption = 0.0
@@ -262,6 +270,7 @@ def validate_dimensions(
     dpi: float,
     page_width_cm: float,
     page_height_cm: float,
+    horizontal_spacing_cm: float = DEFAULT_HORIZONTAL_SPACING_CM,
 ) -> None:
     if width_cm <= 0 or height_cm <= 0:
         raise ValueError("????????? 0?")
@@ -271,8 +280,12 @@ def validate_dimensions(
         raise ValueError("page-width-cm ???? 0?")
     if page_height_cm <= 0:
         raise ValueError("page-height-cm ???? 0?")
+    if horizontal_spacing_cm < 0:
+        raise ValueError("horizontal-spacing-cm ??? 0?")
     if page_width_cm < width_cm:
         raise ValueError("page-width-cm ???????????? page-width-cm ??? --width-cm?")
+    if horizontal_spacing_cm > 0 and page_width_cm < width_cm + horizontal_spacing_cm:
+        raise ValueError("page-width-cm ???????????????????????????????????????")
     if page_height_cm < height_cm:
         raise ValueError("page-height-cm ???????????? page-height-cm ??? --height-cm?")
 
@@ -286,6 +299,7 @@ def main() -> None:
             args.dpi,
             args.page_width_cm,
             args.page_height_cm,
+            horizontal_spacing_cm=args.horizontal_spacing_cm,
         )
         images = gather_images(args.source)
         workbook = build_workbook(
@@ -295,6 +309,7 @@ def main() -> None:
             args.dpi,
             args.page_width_cm,
             args.page_height_cm,
+            horizontal_spacing_cm=args.horizontal_spacing_cm,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         workbook.save(args.output)
