@@ -21,73 +21,81 @@ from typing import Iterable, List
 from PIL import Image as PILImage
 from openpyxl import Workbook
 from openpyxl.drawing.image import Image as XLImage
-from openpyxl.utils import get_column_letter
+from openpyxl.drawing.spreadsheet_drawing import (
+    AnchorMarker,
+    OneCellAnchor,
+    cm_to_EMU,
+    pixels_to_EMU,
+)
+from openpyxl.drawing.xdr import XDRPositiveSize2D
 from openpyxl.worksheet.pagebreak import Break
 
 SUPPORTED_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}
 DEFAULT_CM = 10.0
 DEFAULT_DPI = 96.0
-DEFAULT_PAGE_WIDTH_CM = 21.0  # A4 短边
-DEFAULT_PAGE_HEIGHT_CM = 29.7  # A4 长边
+DEFAULT_PAGE_WIDTH_CM = 21.0  # A4 ??
+DEFAULT_PAGE_HEIGHT_CM = 29.7  # A4 ??
 DEFAULT_VERTICAL_SPACING_CM = 0.2
-DEFAULT_HORIZONTAL_SPACING_CM = 0.0
+DEFAULT_HORIZONTAL_SPACING_CM = 0.2
 BASE_ROW_HEIGHT_PT = 15.0
 BASE_ROW_HEIGHT_CM = BASE_ROW_HEIGHT_PT / 72.0 * 2.54
-DEFAULT_COLUMN_WIDTH_PX = 64.0  # Excel 默认为 8.43 字符 ≈ 64px
+DEFAULT_COLUMN_WIDTH_PX = 64.0  # Excel ?? 8.43 ?? ?64px
 DEFAULT_COLUMN_WIDTH_CM = DEFAULT_COLUMN_WIDTH_PX / DEFAULT_DPI * 2.54
+DEFAULT_COLUMN_WIDTH_PX = 64.0  # Excel ?? 8.43 ?? ?64px
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="把目录中的图片按顺序导出到 Excel 单个工作表，分页填充并缩放到指定厘米（保持原始纵横比）。",
+        description="????????????? Excel ????????????????????????????",
     )
     parser.add_argument(
         "source",
         type=Path,
-        help="包含图片的本地目录（不递归）。",
+        help="???????????????",
     )
     parser.add_argument(
         "output",
         type=Path,
-        help="要生成的 .xlsx 文件路径。",
+        help="???? .xlsx ?????",
     )
     parser.add_argument(
         "--width-cm",
         type=float,
         default=DEFAULT_CM,
-        help=f"目标宽度（厘米），默认 {DEFAULT_CM}cm。",
+        help=f"??????????? {DEFAULT_CM}cm?",
     )
     parser.add_argument(
         "--height-cm",
         type=float,
         default=DEFAULT_CM,
-        help=f"目标高度（厘米），默认 {DEFAULT_CM}cm。",
+        help=f"??????????? {DEFAULT_CM}cm?",
     )
     parser.add_argument(
         "--dpi",
         type=float,
         default=DEFAULT_DPI,
-        help=f"厘米转像素使用的 DPI，默认 {DEFAULT_DPI}。可根据打印设置调整。",
+        help=f"???????? DPI??? {DEFAULT_DPI}???????????",
     )
     parser.add_argument(
         "--page-width-cm",
         type=float,
         default=DEFAULT_PAGE_WIDTH_CM,
-        help=f"单页纸张宽度（厘米），页边距固定为 0，用于计算每行可放图片的总宽度。默认 {DEFAULT_PAGE_WIDTH_CM}cm。",
+        help=f"????????????????? 0?????????????????? {DEFAULT_PAGE_WIDTH_CM}cm?",
     )
     parser.add_argument(
         "--page-height-cm",
         type=float,
         default=DEFAULT_PAGE_HEIGHT_CM,
-        help=f"单页纸张高度（厘米），页边距固定为 0，用于判定分页阈值。默认 {DEFAULT_PAGE_HEIGHT_CM}cm。",
+        help=f"????????????????? 0???????????? {DEFAULT_PAGE_HEIGHT_CM}cm?",
     )
     parser.add_argument(
         "--horizontal-spacing-cm",
         type=float,
         default=DEFAULT_HORIZONTAL_SPACING_CM,
-        help=f"同一行相邻图片之间的最小水平间距（厘米），默认 {DEFAULT_HORIZONTAL_SPACING_CM}cm。",
+        help=f"??????????????????????? {DEFAULT_HORIZONTAL_SPACING_CM}cm?",
     )
     return parser.parse_args()
+
 
 
 def gather_images(directory: Path) -> List[Path]:
@@ -143,30 +151,41 @@ def rows_for_spacing(spacing_cm: float = DEFAULT_VERTICAL_SPACING_CM) -> int:
     return max(1, int(math.ceil(spacing_cm / BASE_ROW_HEIGHT_CM)))
 
 
-def columns_for_width(width_cm: float) -> int:
-    return max(1, int(math.ceil(width_cm / DEFAULT_COLUMN_WIDTH_CM)))
+def column_index_and_offset(x_cm: float) -> tuple[int, float]:
+    if x_cm <= 0:
+        return 0, 0.0
+    col_index = int(x_cm // DEFAULT_COLUMN_WIDTH_CM)
+    offset_cm = x_cm - col_index * DEFAULT_COLUMN_WIDTH_CM
+    return col_index, offset_cm
 
 
-def columns_for_spacing(spacing_cm: float = DEFAULT_HORIZONTAL_SPACING_CM) -> int:
-    if spacing_cm <= 0:
-        return 0
-    return max(1, int(math.ceil(spacing_cm / DEFAULT_COLUMN_WIDTH_CM)))
-
-
-def add_image_block(
+def add_image_with_offset(
     sheet,
     image_path: Path,
     width_px: int,
     height_px: int,
-    column_letter: str,
-    start_row: int,
+    row_index: int,
+    x_cm: float,
 ) -> None:
     img = XLImage(str(image_path))
     img.width = width_px
     img.height = height_px
 
-    anchor = f"{column_letter}{start_row}"
-    sheet.add_image(img, anchor)
+    col_index, col_offset_cm = column_index_and_offset(x_cm)
+    anchor = OneCellAnchor(
+        _from=AnchorMarker(
+            col=col_index,
+            colOff=int(round(cm_to_EMU(col_offset_cm))),
+            row=max(0, row_index - 1),
+            rowOff=0,
+        ),
+        ext=XDRPositiveSize2D(
+            pixels_to_EMU(width_px),
+            pixels_to_EMU(height_px),
+        ),
+    )
+    img.anchor = anchor
+    sheet.add_image(img)
 
 
 def build_workbook(
@@ -201,12 +220,10 @@ def build_workbook(
     row_height_rows = 0
     row_width_consumption = 0.0
     images_in_row = 0
-    current_column_index = 1
     row_spacing_rows = rows_for_spacing(vertical_spacing_cm)
-    column_spacing_cols = columns_for_spacing(horizontal_spacing_cm)
 
     def finalize_row(has_more_images: bool) -> None:
-        nonlocal current_row, row_height_cm, row_height_rows, current_page_consumption
+        nonlocal current_row, row_height_cm, row_height_rows, current_page_consumption, row_width_consumption, images_in_row
         if row_height_cm <= 0:
             return
         spacing_to_apply_cm = vertical_spacing_cm if has_more_images else 0.0
@@ -225,6 +242,8 @@ def build_workbook(
         current_row += row_height_rows + spacing_rows_to_apply
         row_height_cm = 0.0
         row_height_rows = 0
+        row_width_consumption = 0.0
+        images_in_row = 0
 
     for idx, image_path in enumerate(image_list, start=1):
         scaled_width_px, scaled_height_px = calculate_scaled_dimensions(
@@ -237,28 +256,23 @@ def build_workbook(
         required_width_cm = scaled_width_cm if images_in_row == 0 else scaled_width_cm + horizontal_spacing_cm
         if images_in_row > 0 and row_width_consumption + required_width_cm > page_width_cm:
             finalize_row(has_more_images=True)
-            row_width_consumption = 0.0
-            images_in_row = 0
-            current_column_index = 1
             required_width_cm = scaled_width_cm
 
-        column_letter = get_column_letter(current_column_index)
-        add_image_block(
+        x_position_cm = row_width_consumption if images_in_row == 0 else row_width_consumption + horizontal_spacing_cm
+        add_image_with_offset(
             sheet,
             image_path,
             scaled_width_px,
             scaled_height_px,
-            column_letter,
             current_row,
+            x_position_cm,
         )
         row_height_cm = max(row_height_cm, scaled_height_cm)
         row_height_rows = max(row_height_rows, rows_for_height(scaled_height_cm))
-        row_width_consumption += required_width_cm
+        row_width_consumption = x_position_cm + scaled_width_cm
         images_in_row += 1
-        current_column_index += columns_for_width(scaled_width_cm) + column_spacing_cols
 
-        last_image = idx == len(image_list)
-        if last_image:
+        if idx == len(image_list):
             finalize_row(has_more_images=False)
 
     return workbook
@@ -273,21 +287,21 @@ def validate_dimensions(
     horizontal_spacing_cm: float = DEFAULT_HORIZONTAL_SPACING_CM,
 ) -> None:
     if width_cm <= 0 or height_cm <= 0:
-        raise ValueError("????????? 0?")
+        raise ValueError("宽度和高度必须大于 0。")
     if dpi <= 0:
-        raise ValueError("DPI ???? 0?")
+        raise ValueError("DPI 必须大于 0。")
     if page_width_cm <= 0:
-        raise ValueError("page-width-cm ???? 0?")
+        raise ValueError("page-width-cm 必须大于 0。")
     if page_height_cm <= 0:
-        raise ValueError("page-height-cm ???? 0?")
+        raise ValueError("page-height-cm 必须大于 0。")
     if horizontal_spacing_cm < 0:
-        raise ValueError("horizontal-spacing-cm ??? 0?")
+        raise ValueError("horizontal-spacing-cm 不能为负数。")
     if page_width_cm < width_cm:
-        raise ValueError("page-width-cm ???????????? page-width-cm ??? --width-cm?")
+        raise ValueError("page-width-cm 小于图片宽度，请增大 page-width-cm 或减小 --width-cm。")
     if horizontal_spacing_cm > 0 and page_width_cm < width_cm + horizontal_spacing_cm:
-        raise ValueError("page-width-cm ???????????????????????????????????????")
+        raise ValueError("page-width-cm 无法同时容纳图片宽度与指定的水平间距，请调整参数。")
     if page_height_cm < height_cm:
-        raise ValueError("page-height-cm ???????????? page-height-cm ??? --height-cm?")
+        raise ValueError("page-height-cm 小于图片高度，请增大 page-height-cm 或减小 --height-cm。")
 
 
 def main() -> None:
