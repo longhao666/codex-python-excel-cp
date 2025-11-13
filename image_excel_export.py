@@ -1,3 +1,6 @@
+
+
+
 #!/usr/bin/env python3
 """
 将指定文件夹中的图片依次插入同一个 Excel 工作表：
@@ -26,11 +29,11 @@ DEFAULT_CM = 10.0
 DEFAULT_DPI = 96.0
 DEFAULT_PAGE_WIDTH_CM = 21.0  # A4 短边
 DEFAULT_PAGE_HEIGHT_CM = 29.7  # A4 长边
+DEFAULT_SPACING_CM = 0.2
 BASE_ROW_HEIGHT_PT = 15.0
-ROW_GAP = 4
 BASE_ROW_HEIGHT_CM = BASE_ROW_HEIGHT_PT / 72.0 * 2.54
-BLOCK_GAP_CM = ROW_GAP * BASE_ROW_HEIGHT_CM
-COLUMN_GAP_CHARS = 2.0
+DEFAULT_COLUMN_WIDTH_PX = 64.0  # Excel 默认为 8.43 字符 ≈ 64px
+DEFAULT_COLUMN_WIDTH_CM = DEFAULT_COLUMN_WIDTH_PX / DEFAULT_DPI * 2.54
 
 
 def parse_args() -> argparse.Namespace:
@@ -69,13 +72,13 @@ def parse_args() -> argparse.Namespace:
         "--page-width-cm",
         type=float,
         default=DEFAULT_PAGE_WIDTH_CM,
-        help=f"单页可用宽度（厘米），用于计算每页可放列数。默认 {DEFAULT_PAGE_WIDTH_CM}cm。",
+        help=f"????????????????? 0 ?????????????? 21.0cm?",
     )
     parser.add_argument(
         "--page-height-cm",
         type=float,
         default=DEFAULT_PAGE_HEIGHT_CM,
-        help=f"单页可用高度（厘米），超出时自动分页。默认 {DEFAULT_PAGE_HEIGHT_CM}cm。",
+        help=f"????????????????? 0 ???????????? 29.7cm?",
     )
     return parser.parse_args()
 
@@ -103,17 +106,8 @@ def cm_to_pixels(cm: float, dpi: float) -> int:
     return max(1, int(round(cm / 2.54 * dpi)))
 
 
-def cm_to_points(cm: float) -> float:
-    return cm / 2.54 * 72.0
-
-
 def pixels_to_cm(px: int, dpi: float) -> float:
     return px / dpi * 2.54
-
-
-def px_to_column_width(px: int) -> float:
-    # Excel 约以 7px 表示一个列宽单位，这里取近似值即可覆盖图片宽度
-    return round(px / 7.0, 2)
 
 
 def calculate_scaled_dimensions(image_path: Path, max_width_px: int, max_height_px: int) -> tuple[int, int]:
@@ -132,14 +126,24 @@ def calculate_scaled_dimensions(image_path: Path, max_width_px: int, max_height_
     return min(scaled_width, max_width_px), min(scaled_height, max_height_px)
 
 
-def block_consumption_cm(height_cm: float) -> float:
-    return height_cm + BLOCK_GAP_CM
+def rows_for_height(height_cm: float) -> int:
+    return max(1, int(math.ceil(height_cm / BASE_ROW_HEIGHT_CM)))
 
 
-def rows_needed(height_cm: float) -> int:
-    height_points = cm_to_points(height_cm)
-    consumed_rows = max(1, int(math.ceil(height_points / BASE_ROW_HEIGHT_PT)))
-    return consumed_rows + ROW_GAP
+def rows_for_spacing(spacing_cm: float = DEFAULT_SPACING_CM) -> int:
+    if spacing_cm <= 0:
+        return 0
+    return max(1, int(math.ceil(spacing_cm / BASE_ROW_HEIGHT_CM)))
+
+
+def columns_for_width(width_cm: float) -> int:
+    return max(1, int(math.ceil(width_cm / DEFAULT_COLUMN_WIDTH_CM)))
+
+
+def columns_for_spacing(spacing_cm: float = DEFAULT_SPACING_CM) -> int:
+    if spacing_cm <= 0:
+        return 0
+    return max(1, int(math.ceil(spacing_cm / DEFAULT_COLUMN_WIDTH_CM)))
 
 
 def add_image_block(
@@ -168,14 +172,15 @@ def build_workbook(
 ) -> Workbook:
     max_width_px = cm_to_pixels(width_cm, dpi)
     max_height_px = cm_to_pixels(height_cm, dpi)
-    columns_per_page = max(1, int(page_width_cm // width_cm))
-
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "Images"
-    for col_idx in range(1, columns_per_page + 1):
-        col_letter = get_column_letter(col_idx)
-        sheet.column_dimensions[col_letter].width = px_to_column_width(max_width_px) + COLUMN_GAP_CHARS
+    sheet.page_margins.top = 0
+    sheet.page_margins.bottom = 0
+    sheet.page_margins.left = 0
+    sheet.page_margins.right = 0
+    sheet.page_margins.header = 0
+    sheet.page_margins.footer = 0
     orientation = "landscape" if width_cm >= height_cm else "portrait"
     sheet.page_setup.orientation = orientation
     sheet.page_setup.fitToWidth = 1
@@ -186,7 +191,32 @@ def build_workbook(
     current_page_consumption = 0.0
     row_height_cm = 0.0
     row_height_rows = 0
-    col_idx = 0
+    row_width_consumption = 0.0
+    images_in_row = 0
+    current_column_index = 1
+    row_spacing_rows = rows_for_spacing()
+    column_spacing_cols = columns_for_spacing()
+
+    def finalize_row(has_more_images: bool) -> None:
+        nonlocal current_row, row_height_cm, row_height_rows, current_page_consumption
+        if row_height_cm <= 0:
+            return
+        spacing_to_apply_cm = DEFAULT_SPACING_CM if has_more_images else 0.0
+        row_total_height = row_height_cm + spacing_to_apply_cm
+        if (
+            current_page_consumption > 0
+            and current_page_consumption + row_total_height > page_height_cm
+            and current_row > 1
+        ):
+            sheet.row_breaks.append(Break(id=current_row - 1))
+            current_page_consumption = 0.0
+            spacing_to_apply_cm = 0.0
+            row_total_height = row_height_cm
+        current_page_consumption = min(page_height_cm, current_page_consumption + row_total_height)
+        spacing_rows_to_apply = row_spacing_rows if spacing_to_apply_cm else 0
+        current_row += row_height_rows + spacing_rows_to_apply
+        row_height_cm = 0.0
+        row_height_rows = 0
 
     for idx, image_path in enumerate(image_list, start=1):
         scaled_width_px, scaled_height_px = calculate_scaled_dimensions(
@@ -194,8 +224,17 @@ def build_workbook(
             max_width_px,
             max_height_px,
         )
+        scaled_width_cm = pixels_to_cm(scaled_width_px, dpi)
         scaled_height_cm = pixels_to_cm(scaled_height_px, dpi)
-        column_letter = get_column_letter(col_idx + 1)
+        required_width_cm = scaled_width_cm if images_in_row == 0 else scaled_width_cm + DEFAULT_SPACING_CM
+        if images_in_row > 0 and row_width_consumption + required_width_cm > page_width_cm:
+            finalize_row(has_more_images=True)
+            row_width_consumption = 0.0
+            images_in_row = 0
+            current_column_index = 1
+            required_width_cm = scaled_width_cm
+
+        column_letter = get_column_letter(current_column_index)
         add_image_block(
             sheet,
             image_path,
@@ -205,25 +244,14 @@ def build_workbook(
             current_row,
         )
         row_height_cm = max(row_height_cm, scaled_height_cm)
-        row_height_rows = max(row_height_rows, rows_needed(scaled_height_cm))
+        row_height_rows = max(row_height_rows, rows_for_height(scaled_height_cm))
+        row_width_consumption += required_width_cm
+        images_in_row += 1
+        current_column_index += columns_for_width(scaled_width_cm) + column_spacing_cols
 
-        col_idx += 1
-        row_complete = col_idx == columns_per_page
         last_image = idx == len(image_list)
-
-        if row_complete or last_image:
-            row_block_height = block_consumption_cm(row_height_cm)
-            if current_page_consumption > 0 and current_page_consumption + row_block_height > page_height_cm and current_row > 1:
-                sheet.row_breaks.append(Break(id=current_row - 1))
-                current_page_consumption = 0.0
-
-            sheet.row_dimensions[current_row].height = cm_to_points(row_height_cm) + 10
-            current_page_consumption = min(page_height_cm, current_page_consumption + row_block_height)
-
-            current_row += row_height_rows
-            row_height_cm = 0.0
-            row_height_rows = 0
-            col_idx = 0
+        if last_image:
+            finalize_row(has_more_images=False)
 
     return workbook
 
@@ -236,13 +264,17 @@ def validate_dimensions(
     page_height_cm: float,
 ) -> None:
     if width_cm <= 0 or height_cm <= 0:
-        raise ValueError("宽度和高度必须大于 0。")
+        raise ValueError("????????? 0?")
     if dpi <= 0:
-        raise ValueError("DPI 必须大于 0。")
+        raise ValueError("DPI ???? 0?")
     if page_width_cm <= 0:
-        raise ValueError("单页宽度必须大于 0。")
+        raise ValueError("page-width-cm ???? 0?")
     if page_height_cm <= 0:
-        raise ValueError("单页高度必须大于 0。")
+        raise ValueError("page-height-cm ???? 0?")
+    if page_width_cm < width_cm:
+        raise ValueError("page-width-cm ???????????? page-width-cm ??? --width-cm?")
+    if page_height_cm < height_cm:
+        raise ValueError("page-height-cm ???????????? page-height-cm ??? --height-cm?")
 
 
 def main() -> None:
@@ -266,11 +298,12 @@ def main() -> None:
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         workbook.save(args.output)
-        print(f"已写入 {len(images)} 张图片到 {args.output}")
-    except Exception as exc:  # noqa: BLE001 - 直接向用户回显即可
-        print(f"错误: {exc}", file=sys.stderr)
+        print(f"Wrote {len(images)} images to {args.output}")
+    except Exception as exc:  # noqa: BLE001 - 直接回显给用户即可
+        print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
 
 if __name__ == "__main__":
     main()
+
