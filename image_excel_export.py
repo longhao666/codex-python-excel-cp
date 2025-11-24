@@ -202,15 +202,39 @@ def column_index_and_offset(x_cm: float) -> tuple[int, float]:
 def add_image_with_offset(
     sheet,
     image_path: Path,
-    width_px: int,
-    height_px: int,
+    target_width_cm: float,
+    target_height_cm: float,
     row_index: int,
     x_cm: float,
+    dpi: float,
 ) -> None:
+    """
+    使用Excel的图片工具功能插入图片：
+    1. 先启用锁定纵横比
+    2. 只设置一个维度（高度优先）
+    3. 让Excel自动保持比例
+    """
     img = XLImage(str(image_path))
-    img.width = width_px
-    img.height = height_px
 
+    # 第一步：启用Excel的锁定纵横比功能
+    img.drawing.lockAspectRatio = True
+    img.drawing.lockDrawing = True
+
+    # 第二步：只设置一个维度，让Excel自动保持比例
+    # 优先使用高度约束，如果没有高度约束则使用宽度
+    if target_height_cm > 0:
+        # 只设置高度，宽度由Excel自动计算保持比例
+        img.height = cm_to_pixels(target_height_cm, dpi)
+        # 不设置宽度，保持原始比例
+    elif target_width_cm > 0:
+        # 只设置宽度，高度由Excel自动计算保持比例
+        img.width = cm_to_pixels(target_width_cm, dpi)
+        # 不设置高度，保持原始比例
+    else:
+        # 如果没有指定尺寸，保持原始大小
+        pass
+
+    # 第三步：定位图片（使用原始尺寸计算位置）
     col_index, col_offset_cm = column_index_and_offset(x_cm)
     anchor = OneCellAnchor(
         _from=AnchorMarker(
@@ -220,8 +244,8 @@ def add_image_with_offset(
             rowOff=0,
         ),
         ext=XDRPositiveSize2D(
-            pixels_to_EMU(width_px),
-            pixels_to_EMU(height_px),
+            pixels_to_EMU(img.width if hasattr(img, 'width') and img.width else img._size[0]),
+            pixels_to_EMU(img.height if hasattr(img, 'height') and img.height else img._size[1]),
         ),
     )
     img.anchor = anchor
@@ -286,31 +310,41 @@ def build_workbook(
         images_in_row = 0
 
     for idx, image_path in enumerate(image_list, start=1):
-        scaled_width_px, scaled_height_px = calculate_scaled_dimensions(
-            image_path,
-            width_cm,
-            height_cm,
-            dpi,
-        )
-        scaled_width_cm = pixels_to_cm(scaled_width_px, dpi)
-        scaled_height_cm = pixels_to_cm(scaled_height_px, dpi)
-        required_width_cm = scaled_width_cm if images_in_row == 0 else scaled_width_cm + horizontal_spacing_cm
+        # 使用目标尺寸作为布局参考（让Excel处理实际缩放）
+        target_width_cm = width_cm if width_cm > 0 else DEFAULT_CM
+        target_height_cm = height_cm if height_cm > 0 else DEFAULT_CM
+
+        # 优先使用高度进行布局计算
+        if height_cm > 0:
+            layout_height_cm = target_height_cm
+            layout_width_cm = target_height_cm  # 暂时按正方形估算，实际由Excel处理
+        else:
+            layout_width_cm = target_width_cm
+            layout_height_cm = target_width_cm  # 暂时按正方形估算，实际由Excel处理
+
+        # 计算布局位置
+        required_width_cm = layout_width_cm if images_in_row == 0 else layout_width_cm + horizontal_spacing_cm
         if images_in_row > 0 and row_width_consumption + required_width_cm > page_width_cm:
             finalize_row(has_more_images=True)
-            required_width_cm = scaled_width_cm
+            required_width_cm = layout_width_cm
 
         x_position_cm = row_width_consumption if images_in_row == 0 else row_width_consumption + horizontal_spacing_cm
+
+        # 插入图片（让Excel处理实际尺寸）
         add_image_with_offset(
             sheet,
             image_path,
-            scaled_width_px,
-            scaled_height_px,
+            width_cm,  # 原始参数传递
+            height_cm,  # 原始参数传递
             current_row,
             x_position_cm,
+            dpi,
         )
-        row_height_cm = max(row_height_cm, scaled_height_cm)
-        row_height_rows = max(row_height_rows, rows_for_height(scaled_height_cm))
-        row_width_consumption = x_position_cm + scaled_width_cm
+
+        # 更新布局状态（使用估算尺寸）
+        row_height_cm = max(row_height_cm, layout_height_cm)
+        row_height_rows = max(row_height_rows, rows_for_height(layout_height_cm))
+        row_width_consumption = x_position_cm + layout_width_cm
         images_in_row += 1
 
         if idx == len(image_list):
