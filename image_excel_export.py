@@ -4,11 +4,14 @@
 #!/usr/bin/env python3
 """
 将指定文件夹中的图片依次插入同一个 Excel 工作表：
-- 每张图片缩放到给定的厘米尺寸（保持原始纵横比）
+- 每张图片缩放到给定的厘米尺寸（首先锁定纵横比，高度优先）
 - 在一页空间内尽可能塞入多张，超出时自动分页继续
+- 当同时提供宽度和高度时，优先使用高度进行缩放
 
 示例：
     python image_excel_export.py ./photos output.xlsx --width-cm 8 --height-cm 6
+    python image_excel_export.py ./photos output.xlsx --height-cm 6  # 仅高度约束
+    python image_excel_export.py ./photos output.xlsx --width-cm 10  # 仅宽度约束
 """
 from __future__ import annotations
 
@@ -46,29 +49,29 @@ DEFAULT_COLUMN_WIDTH_PX = 64.0  # Excel ?? 8.43 ?? ?64px
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="????????????? Excel ????????????????????????????",
+        description="将图片批量导出到Excel工作表，支持纵横比锁定和高度优先缩放",
     )
     parser.add_argument(
         "source",
         type=Path,
-        help="???????????????",
+        help="包含图片的源目录路径",
     )
     parser.add_argument(
         "output",
         type=Path,
-        help="???? .xlsx ?????",
+        help="输出Excel文件路径 (.xlsx)",
     )
     parser.add_argument(
         "--width-cm",
         type=float,
         default=DEFAULT_CM,
-        help=f"??????????? {DEFAULT_CM}cm?",
+        help=f"目标图片宽度，单位厘米 (默认: {DEFAULT_CM}cm)。当同时指定宽度和高度时，优先使用高度",
     )
     parser.add_argument(
         "--height-cm",
         type=float,
         default=DEFAULT_CM,
-        help=f"??????????? {DEFAULT_CM}cm?",
+        help=f"目标图片高度，单位厘米 (默认: {DEFAULT_CM}cm)。当同时指定宽度和高度时，优先使用此约束",
     )
     parser.add_argument(
         "--dpi",
@@ -125,20 +128,57 @@ def pixels_to_cm(px: int, dpi: float) -> float:
     return px / dpi * 2.54
 
 
-def calculate_scaled_dimensions(image_path: Path, max_width_px: int, max_height_px: int) -> tuple[int, int]:
+def calculate_scaled_dimensions(image_path: Path, target_width_cm: float, target_height_cm: float, dpi: float) -> tuple[int, int]:
+    """
+    计算图片缩放尺寸，首先锁定纵横比，然后应用尺寸约束。
+
+    当同时提供宽度和高度时，优先使用高度作为约束。
+    保持原始纵横比不变。
+
+    Args:
+        image_path: 图片文件路径
+        target_width_cm: 目标宽度（厘米），0表示无约束
+        target_height_cm: 目标高度（厘米），0表示无约束
+        dpi: 每英寸像素数
+
+    Returns:
+        tuple[int, int]: 缩放后的宽度和高度（像素）
+    """
     with PILImage.open(image_path) as pil_image:
         orig_width, orig_height = pil_image.size
 
     if orig_width <= 0 or orig_height <= 0:
         raise ValueError(f"无法确定图片尺寸: {image_path}")
 
-    scale = min(max_width_px / orig_width, max_height_px / orig_height)
-    if scale <= 0:
-        raise ValueError("计算得到的缩放比例无效。")
+    # 计算原始纵横比
+    aspect_ratio = orig_width / orig_height
 
-    scaled_width = max(1, int(round(orig_width * scale)))
-    scaled_height = max(1, int(round(orig_height * scale)))
-    return min(scaled_width, max_width_px), min(scaled_height, max_height_px)
+    # 将目标尺寸转换为像素
+    target_width_px = cm_to_pixels(target_width_cm, dpi) if target_width_cm > 0 else 0
+    target_height_px = cm_to_pixels(target_height_cm, dpi) if target_height_cm > 0 else 0
+
+    # 确定主要约束（当同时提供时优先高度）
+    if target_height_cm > 0:
+        # 使用高度作为主要约束
+        scaled_height_px = min(target_height_px, orig_height)
+        scaled_width_px = int(round(scaled_height_px * aspect_ratio))
+
+        # 如果提供了宽度约束，则进行验证
+        if target_width_cm > 0 and scaled_width_px > target_width_px:
+            # 缩放到适合宽度约束
+            scaled_width_px = target_width_px
+            scaled_height_px = int(round(scaled_width_px / aspect_ratio))
+
+    elif target_width_cm > 0:
+        # 使用宽度作为主要约束
+        scaled_width_px = min(target_width_px, orig_width)
+        scaled_height_px = int(round(scaled_width_px / aspect_ratio))
+
+    else:
+        # 未提供约束，使用原始尺寸
+        scaled_width_px, scaled_height_px = orig_width, orig_height
+
+    return max(1, scaled_width_px), max(1, scaled_height_px)
 
 
 def rows_for_height(height_cm: float) -> int:
@@ -248,8 +288,9 @@ def build_workbook(
     for idx, image_path in enumerate(image_list, start=1):
         scaled_width_px, scaled_height_px = calculate_scaled_dimensions(
             image_path,
-            max_width_px,
-            max_height_px,
+            width_cm,
+            height_cm,
+            dpi,
         )
         scaled_width_cm = pixels_to_cm(scaled_width_px, dpi)
         scaled_height_cm = pixels_to_cm(scaled_height_px, dpi)
@@ -286,6 +327,10 @@ def validate_dimensions(
     page_height_cm: float,
     horizontal_spacing_cm: float = DEFAULT_HORIZONTAL_SPACING_CM,
 ) -> None:
+    """
+    验证输入参数的有效性，包括新纵横比锁定逻辑的验证。
+    """
+    # 基本参数验证
     if width_cm <= 0 or height_cm <= 0:
         raise ValueError("宽度和高度必须大于 0。")
     if dpi <= 0:
@@ -296,6 +341,16 @@ def validate_dimensions(
         raise ValueError("page-height-cm 必须大于 0。")
     if horizontal_spacing_cm < 0:
         raise ValueError("horizontal-spacing-cm 不能为负数。")
+
+    # 纵横比锁定特定的验证
+    if width_cm > 0 and height_cm > 0:
+        # 当同时提供宽度和高度时，验证纵横比是否合理
+        if width_cm / height_cm > 10:  # 过于扁平的图像
+            print(f"警告：图片纵横比过大 ({width_cm:.1f}:{height_cm:.1f})，将优先使用高度约束")
+        if height_cm / width_cm > 10:  # 过于细长的图像
+            print(f"警告：图片纵横比过高 ({height_cm:.1f}:{width_cm:.1f})，将优先使用高度约束")
+
+    # 页面尺寸验证
     if page_width_cm < width_cm:
         raise ValueError("page-width-cm 小于图片宽度，请增大 page-width-cm 或减小 --width-cm。")
     if horizontal_spacing_cm > 0 and page_width_cm < width_cm + horizontal_spacing_cm:
