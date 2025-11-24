@@ -32,6 +32,7 @@ from openpyxl.drawing.spreadsheet_drawing import (
 )
 from openpyxl.drawing.xdr import XDRPositiveSize2D
 from openpyxl.worksheet.pagebreak import Break
+from openpyxl.xml.functions import Element
 
 SUPPORTED_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}
 DEFAULT_CM = 10.0
@@ -210,17 +211,12 @@ def add_image_with_offset(
 ) -> None:
     """
     使用Excel的图片工具功能插入图片：
-    1. 先启用锁定纵横比
-    2. 只设置一个维度（高度优先）
-    3. 让Excel自动保持比例
+    1. 只设置一个维度（高度优先）
+    2. 让Excel自动保持比例
     """
     img = XLImage(str(image_path))
 
-    # 第一步：启用Excel的锁定纵横比功能
-    img.drawing.lockAspectRatio = True
-    img.drawing.lockDrawing = True
-
-    # 第二步：只设置一个维度，让Excel自动保持比例
+    # 只设置一个维度，让Excel自动保持比例
     # 优先使用高度约束，如果没有高度约束则使用宽度
     if target_height_cm > 0:
         # 只设置高度，宽度由Excel自动计算保持比例
@@ -234,7 +230,7 @@ def add_image_with_offset(
         # 如果没有指定尺寸，保持原始大小
         pass
 
-    # 第三步：定位图片（使用原始尺寸计算位置）
+    # 定位图片
     col_index, col_offset_cm = column_index_and_offset(x_cm)
     anchor = OneCellAnchor(
         _from=AnchorMarker(
