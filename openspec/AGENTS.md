@@ -255,7 +255,7 @@ Minimal `design.md` skeleton:
 Every requirement MUST have at least one scenario.
 
 ### Requirement Wording
-- Use SHALL/MUST for normative requirements (avoid should/may unless intentionally non-normative)
+- Use SHALL/MUST/必须 for normative requirements (avoid should/may unless intentionally non-normative)
 
 ### Delta Operations
 
